@@ -1,8 +1,10 @@
 import { useState, useEffect, useRef } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { MapContainer, TileLayer, Marker, Popup, Polyline, Circle, useMap } from 'react-leaflet';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
+import BengaluruMetroLayer from '../components/BengaluruMetroLayer';
+import { ALL_METRO_STATIONS } from '@shared/bengaluruMetro';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 interface Hazard {
@@ -24,8 +26,18 @@ interface Route {
   durationMin: number;
   safetyScore: number;
   hazardsOnRoute: number;
+  safeZonesCount: number;
+  metroStationsNear: string[];
   roadTypes: string[];
   description: string;
+}
+
+interface SafeHaven {
+  id: string;
+  type: 'police_booth' | 'hospital' | 'metro';
+  name: string;
+  lat: number;
+  lng: number;
 }
 
 interface NominatimResult {
@@ -55,33 +67,72 @@ function isNearHazard(lat: number, lng: number, hazards: Hazard[], radiusKm = 0.
   return null;
 }
 
-// Generate intermediate waypoints between two points
+// Generate intermediate waypoints between two points, steering toward safe zones in Women Safety / Safe mode
 function interpolateWaypoints(
   start: [number, number],
   end: [number, number],
   hazards: Hazard[],
+  safeHavens: SafeHaven[],
   avoidHazards: boolean,
-  steps = 6
+  womenSafetyMode: boolean,
+  steps = 8
 ): [number, number][] {
   const pts: [number, number][] = [start];
+  const minSeverity = womenSafetyMode ? 4 : 6;
   for (let i = 1; i < steps; i++) {
     const t = i / steps;
     let lat = start[0] + (end[0] - start[0]) * t;
     let lng = start[1] + (end[1] - start[1]) * t;
 
     if (avoidHazards) {
-      const nearby = isNearHazard(lat, lng, hazards.filter(h => h.severity >= 6));
+      const relevantHazards = hazards.filter(
+        (h) =>
+          h.severity >= minSeverity ||
+          (womenSafetyMode && /light|dark|crime|alley/i.test(`${h.type} ${h.description}`))
+      );
+      const nearby = isNearHazard(lat, lng, relevantHazards, womenSafetyMode ? 0.45 : 0.3);
       if (nearby) {
-        // Deflect perpendicular to avoid hazard
-        const deflect = 0.004;
-        lat += deflect * (Math.random() > 0.5 ? 1 : -1);
-        lng += deflect * (Math.random() > 0.5 ? 1 : -1);
+        // Deflect away from hazard
+        const dLat = lat - nearby.lat;
+        const dLng = lng - nearby.lng;
+        const mag = Math.hypot(dLat, dLng) || 0.001;
+        const step = womenSafetyMode ? 0.005 : 0.0035;
+        lat += (dLat / mag) * step;
+        lng += (dLng / mag) * step;
+      }
+
+      // Gently attract toward nearby Metro / Police Safe Zone if within 1.2 km
+      if (womenSafetyMode && safeHavens.length > 0) {
+        const nearestSafe = safeHavens
+          .map((s) => ({ s, dist: haversineKm(lat, lng, s.lat, s.lng) }))
+          .filter((x) => x.dist <= 1.2 && x.dist > 0.05)
+          .sort((a, b) => a.dist - b.dist)[0];
+        if (nearestSafe) {
+          lat = lat * 0.72 + nearestSafe.s.lat * 0.28;
+          lng = lng * 0.72 + nearestSafe.s.lng * 0.28;
+        }
       }
     }
     pts.push([lat, lng]);
   }
   pts.push(end);
   return pts;
+}
+
+function findSafeZonesAlongRoute(waypoints: [number, number][], safeHavens: SafeHaven[], radiusKm = 0.65) {
+  const matched = new Map<string, SafeHaven>();
+  for (const [lat, lng] of waypoints) {
+    for (const s of safeHavens) {
+      if (haversineKm(lat, lng, s.lat, s.lng) <= radiusKm) {
+        matched.set(s.id, s);
+      }
+    }
+  }
+  const items = Array.from(matched.values());
+  return {
+    total: items.length,
+    metroNames: items.filter((i) => i.type === 'metro').map((i) => i.name).slice(0, 4),
+  };
 }
 
 // Count hazards along a route path
@@ -131,8 +182,33 @@ const hazardIcon = (severity: number) => L.divIcon({
   iconSize: [14, 14], iconAnchor: [7, 7]
 });
 
+const BENGALURU_QUICK_ROUTES = [
+  {
+    label: '🚇 Majestic → Indiranagar',
+    originName: 'Majestic Metro, Bengaluru',
+    origin: [12.9756, 77.5728] as [number, number],
+    destName: 'Indiranagar Metro, Bengaluru',
+    dest: [12.9784, 77.6387] as [number, number],
+  },
+  {
+    label: '🚇 RV College → MG Road',
+    originName: 'Pattanagere (RV College) Metro',
+    origin: [12.9242, 77.4984] as [number, number],
+    destName: 'MG Road Metro, Bengaluru',
+    dest: [12.9756, 77.6066] as [number, number],
+  },
+  {
+    label: '🚇 Jayadeva → Electronic City',
+    originName: 'Jayadeva Hospital Metro',
+    origin: [12.9168, 77.6000] as [number, number],
+    destName: 'Electronic City Metro',
+    dest: [12.8452, 77.6632] as [number, number],
+  },
+];
+
 export default function SafeRoutePage() {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const [originQuery, setOriginQuery]   = useState('');
   const [destQuery, setDestQuery]       = useState('');
   const [originSuggestions, setOriginSug] = useState<NominatimResult[]>([]);
@@ -142,36 +218,86 @@ export default function SafeRoutePage() {
   const [routes, setRoutes]             = useState<Route[]>([]);
   const [selectedRoute, setSelectedRoute] = useState<'safe' | 'balanced' | 'fast'>('safe');
   const [hazards, setHazards]           = useState<Hazard[]>([]);
+  const [infraHavens, setInfraHavens]   = useState<SafeHaven[]>([]);
   const [loading, setLoading]           = useState(false);
   const [showHazards, setShowHazards]   = useState(true);
-  const [mapCenter]                     = useState<[number, number]>([20, 0]);
+  const [showMetro, setShowMetro]       = useState(true);
+  const [womenSafetyMode, setWomenSafetyMode] = useState(searchParams.get('womenSafety') === '1');
+  const [mapCenter, setMapCenter]       = useState<[number, number]>([12.9716, 77.5946]);
+  const [focusCenter, setFocusCenter]   = useState<[number, number] | null>(null);
   const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Fetch live hazards from dashboard API
+  const allSafeHavens: SafeHaven[] = [
+    ...infraHavens,
+    ...ALL_METRO_STATIONS.map((s) => ({
+      id: s.id,
+      type: 'metro' as const,
+      name: `${s.name} Metro`,
+      lat: s.lat,
+      lng: s.lng,
+    })),
+  ];
+
+  // Fetch live hazards + safe-zone infrastructure from backend API
   useEffect(() => {
     fetch('/api/reports/all')
       .then(r => r.json())
       .then(d => {
         if (d.success && d.data?.reports) {
-          const h: Hazard[] = d.data.reports.map((r: any) => ({
-            id: String(r.report_id),
-            type: r.category || 'Unknown',
-            lat: r.latitude,
-            lng: r.longitude,
-            severity: r.severity || 5,
-            description: r.description || r.category
-          }));
+          const h: Hazard[] = d.data.reports
+            .filter((r: any) => (r.status || '').toLowerCase() !== 'resolved')
+            .map((r: any) => ({
+              id: String(r.report_id),
+              type: r.category || 'Unknown',
+              lat: Number(r.latitude),
+              lng: Number(r.longitude),
+              severity: r.severity || 5,
+              description: r.description || r.category
+            }));
           setHazards(h);
         }
       })
       .catch(() => {
-        // Offline fallback: use static hazard data
         setHazards([
           { id: 'h1', type: 'Pothole', lat: 12.9352, lng: 77.6245, severity: 9, description: 'Severe pothole cluster' },
-          { id: 'h2', type: 'Drainage', lat: 12.9121, lng: 77.6446, severity: 8, description: 'Road flooding' },
+          { id: 'h2', type: 'Streetlight', lat: 12.9719, lng: 77.6408, severity: 8, description: 'Broken streetlights on 100ft Road' },
           { id: 'h3', type: 'Road Crack', lat: 12.9252, lng: 77.5938, severity: 6, description: 'Surface cracking' },
         ]);
       });
+
+    fetch('/api/infrastructure')
+      .then(r => r.json())
+      .then(d => {
+        if (d.success && Array.isArray(d.data)) {
+          const havens: SafeHaven[] = [];
+          const brokenLights: Hazard[] = [];
+          d.data.forEach((inf: any) => {
+            if (inf.type === 'police_booth' || inf.type === 'hospital') {
+              havens.push({
+                id: `inf-${inf.infra_id}`,
+                type: inf.type,
+                name: inf.notes || (inf.type === 'police_booth' ? 'Police Booth' : 'Hospital'),
+                lat: Number(inf.latitude),
+                lng: Number(inf.longitude),
+              });
+            } else if (inf.type === 'streetlight' && inf.status === 'broken') {
+              brokenLights.push({
+                id: `bl-${inf.infra_id}`,
+                type: 'Broken Streetlight',
+                lat: Number(inf.latitude),
+                lng: Number(inf.longitude),
+                severity: 8,
+                description: inf.notes || 'Broken streetlight — dark spot',
+              });
+            }
+          });
+          setInfraHavens(havens);
+          if (brokenLights.length > 0) {
+            setHazards((prev) => [...prev, ...brokenLights]);
+          }
+        }
+      })
+      .catch(() => {});
   }, []);
 
   // Nominatim search with debounce
@@ -190,46 +316,58 @@ export default function SafeRoutePage() {
     }, 400);
   };
 
-  const computeRoutes = () => {
-    if (!origin || !dest) return;
+  const computeRoutesWithCoords = (startPt: [number, number], endPt: [number, number]) => {
     setLoading(true);
     setTimeout(() => {
-      const directDist = haversineKm(origin[0], origin[1], dest[0], dest[1]);
+      const directDist = haversineKm(startPt[0], startPt[1], endPt[0], endPt[1]);
 
-      const safeWP     = interpolateWaypoints(origin, dest, hazards, true,  8);
-      const balancedWP = interpolateWaypoints(origin, dest, hazards, false, 6);
-      const fastWP     = [origin, dest] as [number, number][];
+      const safeWP     = interpolateWaypoints(startPt, endPt, hazards, allSafeHavens, true, womenSafetyMode, 10);
+      const balancedWP = interpolateWaypoints(startPt, endPt, hazards, allSafeHavens, false, false, 6);
+      const fastWP     = [startPt, endPt] as [number, number][];
 
       const safeHazards     = countHazardsAlongRoute(safeWP, hazards);
       const balancedHazards = countHazardsAlongRoute(balancedWP, hazards);
       const fastHazards     = countHazardsAlongRoute(fastWP, hazards);
 
-      const safeScore     = computeSafetyScore(safeHazards, hazards.length, 'safe');
+      const safeZonesSafe     = findSafeZonesAlongRoute(safeWP, allSafeHavens, 0.75);
+      const safeZonesBalanced = findSafeZonesAlongRoute(balancedWP, allSafeHavens, 0.55);
+      const safeZonesFast     = findSafeZonesAlongRoute(fastWP, allSafeHavens, 0.45);
+
+      const safeScore     = Math.min(100, computeSafetyScore(safeHazards, hazards.length, 'safe') + Math.min(10, safeZonesSafe.total * 2));
       const balancedScore = computeSafetyScore(balancedHazards, hazards.length, 'balanced');
       const fastScore     = computeSafetyScore(fastHazards, hazards.length, 'fast');
 
-      const safeDist     = directDist * 1.25;
+      const safeDist     = directDist * (womenSafetyMode ? 1.28 : 1.22);
       const balancedDist = directDist * 1.10;
       const fastDist     = directDist * 1.02;
 
       setRoutes([
         {
-          id: 'safe', label: 'Safest Route', color: '#22c55e', emoji: '🛡️',
+          id: 'safe',
+          label: womenSafetyMode ? 'Guardian Path (Women Safe)' : 'Guardian Path (Safest)',
+          color: '#22c55e',
+          emoji: womenSafetyMode ? '🌙' : '🛡️',
           waypoints: safeWP,
           distanceKm: +safeDist.toFixed(1),
-          durationMin: Math.round((safeDist / SPEED.safe) * 60),
+          durationMin: Math.max(1, Math.round((safeDist / SPEED.safe) * 60)),
           safetyScore: safeScore,
           hazardsOnRoute: safeHazards,
-          roadTypes: ['SH', 'MDR', 'Local'],
-          description: 'Avoids all high-severity hazards. Slightly longer but significantly safer.'
+          safeZonesCount: safeZonesSafe.total,
+          metroStationsNear: safeZonesSafe.metroNames,
+          roadTypes: womenSafetyMode ? ['Well-Lit Arterial', 'Metro Corridor', 'Police Zone'] : ['SH', 'MDR', 'Metro Safe Zone'],
+          description: womenSafetyMode
+            ? 'Prioritizes well-lit streets, avoids broken streetlights, and routes near Metro stations & Police booths.'
+            : 'Avoids high-severity hazards and stays close to transit & emergency safe zones.'
         },
         {
           id: 'balanced', label: 'Balanced Route', color: '#f59e0b', emoji: '⚖️',
           waypoints: balancedWP,
           distanceKm: +balancedDist.toFixed(1),
-          durationMin: Math.round((balancedDist / SPEED.balanced) * 60),
+          durationMin: Math.max(1, Math.round((balancedDist / SPEED.balanced) * 60)),
           safetyScore: balancedScore,
           hazardsOnRoute: balancedHazards,
+          safeZonesCount: safeZonesBalanced.total,
+          metroStationsNear: safeZonesBalanced.metroNames,
           roadTypes: ['NH', 'SH'],
           description: 'Good balance of speed and safety. Avoids critical hazards only.'
         },
@@ -237,15 +375,23 @@ export default function SafeRoutePage() {
           id: 'fast', label: 'Fastest Route', color: '#3b82f6', emoji: '⚡',
           waypoints: fastWP,
           distanceKm: +fastDist.toFixed(1),
-          durationMin: Math.round((fastDist / SPEED.fast) * 60),
+          durationMin: Math.max(1, Math.round((fastDist / SPEED.fast) * 60)),
           safetyScore: fastScore,
           hazardsOnRoute: fastHazards,
+          safeZonesCount: safeZonesFast.total,
+          metroStationsNear: safeZonesFast.metroNames,
           roadTypes: ['NH'],
-          description: 'Direct path. May pass through hazard zones. Use with caution.'
+          description: 'Direct path. May pass through unlit or hazard zones. Use with caution.'
         }
       ]);
+      setSelectedRoute('safe');
       setLoading(false);
-    }, 800);
+    }, 500);
+  };
+
+  const computeRoutes = () => {
+    if (!origin || !dest) return;
+    computeRoutesWithCoords(origin, dest);
   };
 
   const activeRoute = routes.find(r => r.id === selectedRoute);
@@ -264,22 +410,42 @@ export default function SafeRoutePage() {
   return (
     <div className="h-screen flex flex-col bg-gray-950 text-white overflow-hidden">
       {/* Header */}
-      <header className="bg-gray-900 border-b border-gray-800 px-4 py-3 flex items-center gap-3 flex-shrink-0">
+      <header className="bg-gray-900 border-b border-gray-800 px-4 py-3 flex flex-wrap items-center gap-2 flex-shrink-0">
         <button onClick={() => navigate('/')} className="text-gray-400 hover:text-white">
           <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7"/>
           </svg>
         </button>
         <div>
-          <h1 className="font-bold text-white text-base">🛡️ Safe Route Planner</h1>
-          <p className="text-gray-400 text-xs">{hazards.length} live hazards loaded · Global search</p>
+          <h1 className="font-bold text-white text-base">🛡️ Safe Route & Guardian Path</h1>
+          <p className="text-gray-400 text-xs">{hazards.length} live hazards · {ALL_METRO_STATIONS.length} Metro Safe Zones</p>
         </div>
-        <button
-          onClick={() => setShowHazards(h => !h)}
-          className={`ml-auto px-3 py-1.5 rounded-lg text-xs font-semibold transition ${showHazards ? 'bg-red-900/40 text-red-400 border border-red-700' : 'bg-gray-800 text-gray-400 border border-gray-700'}`}
-        >
-          {showHazards ? '⚠️ Hazards ON' : '⚠️ Hazards OFF'}
-        </button>
+        <div className="ml-auto flex flex-wrap items-center gap-1.5">
+          <button
+            onClick={() => { setMapCenter([12.9716, 77.5946]); setFocusCenter([12.9716, 77.5946]); }}
+            className="px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-teal-900/60 text-teal-300 border border-teal-700 hover:bg-teal-800"
+          >
+            📍 Bengaluru
+          </button>
+          <button
+            onClick={() => setShowMetro(m => !m)}
+            className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold transition ${showMetro ? 'bg-purple-900/60 text-purple-300 border border-purple-600' : 'bg-gray-800 text-gray-400 border border-gray-700'}`}
+          >
+            🚇 Metro {showMetro ? 'ON' : 'OFF'}
+          </button>
+          <button
+            onClick={() => setWomenSafetyMode(w => !w)}
+            className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold transition ${womenSafetyMode ? 'bg-fuchsia-700 text-white border border-fuchsia-400' : 'bg-gray-800 text-fuchsia-300 border border-fuchsia-800'}`}
+          >
+            🌙 Women Safety {womenSafetyMode ? 'ON' : 'OFF'}
+          </button>
+          <button
+            onClick={() => setShowHazards(h => !h)}
+            className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold transition ${showHazards ? 'bg-red-900/40 text-red-400 border border-red-700' : 'bg-gray-800 text-gray-400 border border-gray-700'}`}
+          >
+            {showHazards ? '⚠️ Hazards ON' : '⚠️ Hazards OFF'}
+          </button>
+        </div>
       </header>
 
       {/* Search inputs */}
@@ -341,13 +507,35 @@ export default function SafeRoutePage() {
             {loading ? '⏳' : '🔍 Go'}
           </button>
         </div>
+
+        {/* Quick Bengaluru Corridor Presets */}
+        <div className="flex flex-wrap items-center gap-1.5 mt-2">
+          <span className="text-[11px] text-gray-400 font-semibold mr-1">Quick Demo:</span>
+          {BENGALURU_QUICK_ROUTES.map((qr) => (
+            <button
+              key={qr.label}
+              onClick={() => {
+                setOrigin(qr.origin);
+                setDest(qr.dest);
+                setOriginQuery(qr.originName);
+                setDestQuery(qr.destName);
+                setOriginSug([]);
+                setDestSug([]);
+                computeRoutesWithCoords(qr.origin, qr.dest);
+              }}
+              className="px-2.5 py-1 rounded-lg bg-gray-800 hover:bg-teal-900/60 text-gray-200 border border-gray-700 hover:border-teal-600 text-[11px] font-medium transition"
+            >
+              {qr.label}
+            </button>
+          ))}
+        </div>
       </div>
 
       {/* Map */}
       <div className="flex-1 relative min-h-0">
         <MapContainer
           center={origin || mapCenter}
-          zoom={origin ? 13 : 2}
+          zoom={origin ? 13 : 12}
           className="w-full h-full"
           zoomControl={false}
         >
@@ -356,6 +544,28 @@ export default function SafeRoutePage() {
             url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
           />
           {bounds && <FitBounds bounds={bounds} />}
+          {focusCenter && !bounds && <MapFlyTo center={focusCenter} />}
+
+          {/* Bengaluru Namma Metro Safe-Zone Transit Layer */}
+          <BengaluruMetroLayer visible={showMetro} highlightSafeZones={womenSafetyMode} />
+
+          {/* Police Booths & Hospitals (Safe Zones) */}
+          {infraHavens.map((haven) => (
+            <Marker
+              key={haven.id}
+              position={[haven.lat, haven.lng]}
+              icon={L.divIcon({
+                className: '',
+                html: `<div style="background:${haven.type === 'police_booth' ? '#2563eb' : '#db2777'};width:22px;height:22px;border-radius:50%;border:2px solid white;display:flex;align-items:center;justify-content:center;font-size:12px;box-shadow:0 2px 6px rgba(0,0,0,0.4)">${haven.type === 'police_booth' ? '👮' : '🏥'}</div>`,
+                iconSize: [22, 22],
+                iconAnchor: [11, 11],
+              })}
+            >
+              <Popup>
+                <div className="text-xs font-semibold">{haven.name}</div>
+              </Popup>
+            </Marker>
+          ))}
 
           {/* Hazard markers */}
           {showHazards && hazards.map(h => (
@@ -457,13 +667,21 @@ export default function SafeRoutePage() {
                   <p className="text-xs text-gray-400">Hazards</p>
                 </div>
               </div>
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <p className="text-xs text-gray-400 mb-1">{activeRoute.description}</p>
-                  <div className="flex gap-1">
+                  <p className="text-xs text-gray-300 mb-1">{activeRoute.description}</p>
+                  <div className="flex flex-wrap gap-1">
                     {activeRoute.roadTypes.map(rt => (
                       <span key={rt} className="px-2 py-0.5 bg-gray-800 text-gray-300 rounded text-xs font-mono border border-gray-700">{rt}</span>
                     ))}
+                    <span className="px-2 py-0.5 bg-teal-900/60 text-teal-300 rounded text-xs font-semibold border border-teal-700">
+                      🛡️ {activeRoute.safeZonesCount} Safe Zones Nearby
+                    </span>
+                    {activeRoute.metroStationsNear.length > 0 && (
+                      <span className="px-2 py-0.5 bg-purple-900/60 text-purple-200 rounded text-xs font-semibold border border-purple-700">
+                        🚇 {activeRoute.metroStationsNear.join(', ')}
+                      </span>
+                    )}
                   </div>
                 </div>
                 <button

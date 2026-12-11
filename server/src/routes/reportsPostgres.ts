@@ -102,7 +102,7 @@ router.post('/', authenticate, upload.single('photo'), async (req: any, res: Res
       gpsExtracted: gpsExtracted === 'true'
     } : null;
 
-    // Infer road type (not persisted if DB column missing) and Insert report into database using PostGIS
+    // Infer road type and Insert report into database using PostGIS
     const road_type = inferRoadType(category, parseInt(severity || '5'), description);
     const result = await pool.query(
       `INSERT INTO reports (
@@ -115,14 +115,16 @@ router.post('/', authenticate, upload.single('photo'), async (req: any, res: Res
         photo_metadata,
         user_experience,
         critical_score,
+        road_type,
         report_status,
         status,
-        created_at
+        created_at,
+        updated_at
       ) VALUES (
         $1, $2, $3, $4, 
         ST_SetSRID(ST_MakePoint($5, $6), 4326)::geography,
-        $7, $8, $9, $10, 'Received', 'Report Received', CURRENT_TIMESTAMP
-      ) RETURNING report_id, category, severity, description, created_at`,
+        $7, $8, $9, $10, $11, 'Received', 'Report Received', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+      ) RETURNING report_id, category, severity, description, photo_url, road_type, user_id, created_at`,
       [
         category,
         parseInt(severity),
@@ -133,11 +135,30 @@ router.post('/', authenticate, upload.single('photo'), async (req: any, res: Res
         photoUrl,
         photoMetadata ? JSON.stringify(photoMetadata) : null,
         userExperience || null,
-        parseInt(severity) // Use severity as critical_score
+        parseInt(severity), // Use severity as critical_score
+        road_type
       ]
     );
 
     const report = result.rows[0];
+
+    // Emit websocket event unconditionally for real-time dashboard & map sync
+    if (io) {
+      io.emit('new-report', {
+        report_id: report.report_id,
+        user_id: report.user_id,
+        category: report.category,
+        severity: report.severity,
+        description: report.description,
+        latitude: parseFloat(latitude),
+        longitude: parseFloat(longitude),
+        photo_url: report.photo_url,
+        created_at: report.created_at,
+        status: 'Report Received',
+        report_status: 'Received',
+        road_type: report.road_type || road_type
+      });
+    }
 
     // Create a notification for officials
     try {
@@ -148,20 +169,10 @@ router.post('/', authenticate, upload.single('photo'), async (req: any, res: Res
          RETURNING *`,
         [report.report_id, notifMessage]
       );
-      
-      // Emit websocket events for real-time notification
-      if (io) {
-        // Broadcast new report to all officials
-        io.emit('new-report', {
-          report_id: report.report_id,
-          category: report.category,
-          severity: report.severity,
-          description: report.description,
-          latitude: parseFloat(latitude),
-          longitude: parseFloat(longitude),
-          created_at: report.created_at,
-          status: 'Report Received',
-          road_type
+      if (io && notifResult.rows[0]) {
+        io.emit('new-notification', {
+          notification: notifResult.rows[0],
+          message: 'New notification received'
         });
       }
     } catch (notifErr) {
@@ -214,7 +225,7 @@ router.get('/all', async (req: Request, res: Response) => {
       FROM reports r
       LEFT JOIN users u ON r.user_id = u.user_id
       ORDER BY r.created_at DESC
-      LIMIT 100
+      LIMIT 500
     `;
 
     const result = await pool.query(query);
@@ -375,6 +386,65 @@ router.get('/:id', authenticate, async (req: Request, res: Response) => {
   }
 });
 
+// PATCH /api/reports/:id - General report update (budget sanction, status, contractor, etc.)
+router.patch('/:id', async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { amount_sanctioned, status, estimated_fix_date, contractor_name } = req.body;
+
+    const updates: string[] = ['updated_at = CURRENT_TIMESTAMP'];
+    const params: any[] = [];
+
+    if (amount_sanctioned !== undefined) {
+      params.push(Number(amount_sanctioned));
+      updates.push(`amount_sanctioned = $${params.length}`);
+    }
+    if (status) {
+      params.push(status);
+      updates.push(`status = $${params.length}`);
+      params.push(status);
+      updates.push(`report_status = $${params.length}`);
+    }
+    if (estimated_fix_date) {
+      params.push(estimated_fix_date);
+      updates.push(`estimated_fix_date = $${params.length}`);
+    }
+    if (contractor_name) {
+      params.push(contractor_name);
+      updates.push(`contractor_name = $${params.length}`);
+    }
+
+    params.push(id);
+    const result = await pool.query(
+      `UPDATE reports SET ${updates.join(', ')} WHERE report_id = $${params.length} RETURNING *`,
+      params
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Report not found' });
+    }
+
+    const updated = result.rows[0];
+    if (io && status) {
+      io.emit('report-status-changed', {
+        reportId: Number(id),
+        status,
+        userId: updated.user_id,
+        category: updated.category
+      });
+    }
+
+    res.json({ success: true, data: updated });
+  } catch (error) {
+    console.error('Error updating report:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to update report',
+      error: error instanceof Error ? error.message : 'Unknown error'
+    });
+  }
+});
+
 // PATCH /api/reports/:id/status - Update report status (for officials)
 router.patch('/:id/status', async (req: Request, res: Response) => {
   try {
@@ -406,63 +476,67 @@ router.patch('/:id/status', async (req: Request, res: Response) => {
     // Update the report status
     const result = await pool.query(
       `UPDATE reports 
-       SET status = $1, report_status = $1, updated_at = CURRENT_TIMESTAMP
+       SET status = $1::varchar,
+           report_status = $1::text,
+           actual_fix_date = CASE WHEN $1::text = 'Resolved' THEN CURRENT_TIMESTAMP ELSE actual_fix_date END,
+           resolved_at = CASE WHEN $1::text = 'Resolved' THEN CURRENT_TIMESTAMP ELSE resolved_at END,
+           updated_at = CURRENT_TIMESTAMP
        WHERE report_id = $2
        RETURNING report_id, status, updated_at`,
       [status, id]
     );
 
-    // If status is updated, send notification to the citizen who reported it
-    if (report.user_id) {
-      try {
-        let message = '';
-        let type = 'info';
-        
-        if (status === 'Resolved') {
-          message = `Great news! The ${report.category} issue you reported has been resolved. Thank you for helping make your community safer!`;
-          type = 'success';
-        } else if (status === 'In Progress') {
-          message = `Update: The ${report.category} issue you reported is now being fixed. We will update you once it's resolved.`;
-          type = 'info';
-        } else {
-          message = `Update: The status of your report for ${report.category} has been changed to "${status}".`;
-          type = 'info';
-        }
+    // Emit Socket.IO event unconditionally for real-time sync across all clients
+    if (io) {
+      io.emit('report-status-changed', {
+        reportId: Number(id),
+        status,
+        userId: report.user_id,
+        category: report.category
+      });
 
-        const notifResult = await pool.query(
-          `INSERT INTO notifications (user_id, report_id, message, type, sent_at)
-           VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)
-           RETURNING *`,
-          [report.user_id, id, message, type]
-        );
-
-        // Emit new-notification socket event so the citizen PWA gets it in real-time
-        if (io) {
-          io.emit('new-notification', {
-            notification: notifResult.rows[0],
-            message: 'New notification received'
-          });
-        }
-      } catch (notifError) {
-        console.error('Error sending notification:', notifError);
-        // Don't fail the request if notification fails
+      if (status === 'Resolved') {
+        io.emit('report-resolved', {
+          reportId: Number(id),
+          userId: report.user_id,
+          category: report.category,
+          message: `Great news! The ${report.category} issue you reported has been resolved.`
+        });
       }
     }
 
-    // Emit Socket.IO event for real-time updates
-    if (io) {
-      io.emit('report-status-changed', {
-        reportId: id,
-        status: status,
-        userId: report.user_id
-      });
-      
+    // Create notification for citizen / log
+    try {
+      let message = '';
+      let type = 'info';
+
       if (status === 'Resolved') {
-        io.emit('report-resolved', {
-          reportId: id,
-          userId: report.user_id
+        message = `Great news! The ${report.category} issue you reported has been resolved. Thank you for helping make your community safer!`;
+        type = 'success';
+      } else if (status === 'In Progress') {
+        message = `Update: The ${report.category} issue you reported is now being fixed. We will update you once it's resolved.`;
+        type = 'info';
+      } else {
+        message = `Update: The status of your report for ${report.category} has been changed to "${status}".`;
+        type = 'info';
+      }
+
+      const notifResult = await pool.query(
+        `INSERT INTO notifications (user_id, report_id, message, type, sent_at)
+         VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)
+         RETURNING *`,
+        [report.user_id || null, id, message, type]
+      );
+
+      if (io && notifResult.rows[0]) {
+        io.emit('new-notification', {
+          notification: notifResult.rows[0],
+          userId: report.user_id,
+          message: 'New notification received'
         });
       }
+    } catch (notifError) {
+      console.error('Error sending notification:', notifError);
     }
 
     res.json({
@@ -489,8 +563,11 @@ router.patch('/:id/resolve', authenticate, async (req: any, res: Response) => {
     // Update report status
     const result = await pool.query(
       `UPDATE reports 
-       SET status = 'Resolved', 
+       SET status = 'Resolved',
+           report_status = 'Resolved',
            resolved_at = CURRENT_TIMESTAMP,
+           actual_fix_date = CURRENT_TIMESTAMP,
+           updated_at = CURRENT_TIMESTAMP,
            resolved_by = $1
        WHERE report_id = $2
        RETURNING report_id, category, user_id, description,
@@ -507,47 +584,45 @@ router.patch('/:id/resolve', authenticate, async (req: any, res: Response) => {
     }
 
     const report = result.rows[0];
+    const message = `Great news! The ${report.category} issue you reported has been resolved. Thank you for helping make your community safer!`;
 
-    // Create notification for the citizen who reported it
-    if (report.user_id) {
-      try {
-        const message = `Great news! The ${report.category} issue you reported has been resolved. Thank you for helping make your community safer!`;
-        const notifResult = await pool.query(
-          `INSERT INTO notifications (user_id, report_id, message, type, sent_at)
-           VALUES ($1, $2, $3, 'success', CURRENT_TIMESTAMP)
-           RETURNING *`,
-          [report.user_id, id, message]
-        );
+    // Emit WebSocket events unconditionally so Citizen App & Dashboard sync immediately
+    if (io) {
+      io.emit('report-resolved', {
+        reportId: report.report_id,
+        userId: report.user_id,
+        category: report.category,
+        message
+      });
 
-        // Emit WebSocket events for real-time notifications
-        if (io) {
-          // Notify the specific citizen
-          io.emit('report-resolved', {
-            reportId: report.report_id,
-            userId: report.user_id,
-            category: report.category,
-            message: message
-          });
+      io.emit('report-status-changed', {
+        reportId: Number(id),
+        status: 'Resolved',
+        userId: report.user_id,
+        category: report.category
+      });
 
-          // Broadcast notification update
-          io.emit('new-notification', {
-            notification: notifResult.rows[0],
-            userId: report.user_id,
-            message: 'New notification received'
-          });
+      console.log('📡 Broadcasted report-resolved event for report:', report.report_id);
+    }
 
-          // Broadcast status change to update maps
-          io.emit('report-status-changed', {
-            reportId: id,
-            status: 'Resolved',
-            userId: report.user_id
-          });
+    // Create notification in DB
+    try {
+      const notifResult = await pool.query(
+        `INSERT INTO notifications (user_id, report_id, message, type, sent_at)
+         VALUES ($1, $2, $3, 'success', CURRENT_TIMESTAMP)
+         RETURNING *`,
+        [report.user_id || null, id, message]
+      );
 
-          console.log('📡 Broadcasted report-resolved event for report:', report.report_id);
-        }
-      } catch (notifError) {
-        console.error('Error creating notification:', notifError);
+      if (io && notifResult.rows[0]) {
+        io.emit('new-notification', {
+          notification: notifResult.rows[0],
+          userId: report.user_id,
+          message: 'New notification received'
+        });
       }
+    } catch (notifError) {
+      console.error('Error creating notification:', notifError);
     }
 
     res.json({

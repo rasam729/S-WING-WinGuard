@@ -1,6 +1,12 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import ExifReader from 'exifreader';
+import {
+  enqueueOfflineReport,
+  fileToCompressedDataUrl,
+  getOfflineReports,
+  syncOfflineReports,
+} from '../utils/offlineQueue';
 
 interface EnhancedReportFormProps {
   isOpen: boolean;
@@ -35,6 +41,29 @@ const EnhancedReportForm: React.FC<EnhancedReportFormProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [aiAnalysis, setAiAnalysis] = useState<string>('');
+  const [womenSafetyFlag, setWomenSafetyFlag] = useState(false);
+  const [isOnline, setIsOnline] = useState<boolean>(typeof navigator !== 'undefined' ? navigator.onLine : true);
+  const [queuedCount, setQueuedCount] = useState<number>(() => getOfflineReports().length);
+
+  useEffect(() => {
+    const handleOnline = async () => {
+      setIsOnline(true);
+      if (token && getOfflineReports().length > 0) {
+        const res = await syncOfflineReports(token);
+        setQueuedCount(getOfflineReports().length);
+        if (res.syncedCount > 0) {
+          setAiAnalysis(`🔄 Synced ${res.syncedCount} offline report(s) to WinGuard server!`);
+        }
+      }
+    };
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [token]);
 
   // ===== KEYWORD TRIAGE MAPPING =====
   const KEYWORD_TO_CATEGORY: Record<string, string> = {
@@ -42,54 +71,118 @@ const EnhancedReportForm: React.FC<EnhancedReportFormProps> = ({
     'potholes': 'Pothole',
     'hole': 'Pothole',
     'crater': 'Pothole',
+    'waterlogging': 'Road Damage',
+    'waterlogged': 'Road Damage',
+    'flood': 'Road Damage',
+    'flooded': 'Road Damage',
+    'drainage': 'Road Damage',
     'streetlight': 'Streetlight',
     'street light': 'Streetlight',
     'light': 'Streetlight',
     'lamp': 'Streetlight',
     'lighting': 'Streetlight',
+    'flickering': 'Streetlight',
     'broken light': 'Streetlight',
+    'no light': 'Streetlight',
     'crack': 'Road Damage',
     'cracks': 'Road Damage',
     'damage': 'Road Damage',
     'damaged': 'Road Damage',
+    'footpath': 'Road Damage',
+    'dumping': 'Road Damage',
     'crime': 'Crime',
     'theft': 'Crime',
     'assault': 'Crime',
+    'harassment': 'Crime',
+    'stalking': 'Crime',
+    'unsafe': 'Crime',
     'dark': 'Dark Alley',
+    'darkness': 'Dark Alley',
     'alley': 'Dark Alley',
-    'unsafe': 'Crime'
+    'isolated': 'Dark Alley',
+    'deserted': 'Dark Alley'
   };
 
   // ===== KEYWORD TRIAGE FUNCTION =====
-  const triageByKeywords = (text: string): string | null => {
-    const words = text.toLowerCase().split(/\s+/);
-    
+  const triageByKeywords = (text: string): { category: string | null; isAfterDark: boolean; suggestedScore?: number } => {
+    const lower = text.toLowerCase();
+    const isAfterDark = /dark|streetlight|street light|no light|isolated|deserted|night|women|harassment|stalking|alley|unsafe/.test(lower);
+    const isUrgent = /urgent|severe|deep|accident|crime|assault|harassment|flood|critical/.test(lower);
+    let matchedCategory: string | null = null;
+
+    const words = lower.split(/\s+/);
     for (const word of words) {
       if (KEYWORD_TO_CATEGORY[word]) {
-        return KEYWORD_TO_CATEGORY[word];
+        matchedCategory = KEYWORD_TO_CATEGORY[word];
+        break;
       }
     }
-    
-    // Check for partial matches
-    for (const [keyword, category] of Object.entries(KEYWORD_TO_CATEGORY)) {
-      if (text.toLowerCase().includes(keyword)) {
-        return category;
+
+    if (!matchedCategory) {
+      for (const [keyword, category] of Object.entries(KEYWORD_TO_CATEGORY)) {
+        if (lower.includes(keyword)) {
+          matchedCategory = category;
+          break;
+        }
       }
     }
-    
-    return null;
+
+    return {
+      category: matchedCategory,
+      isAfterDark,
+      suggestedScore: isUrgent ? 9 : isAfterDark ? 8 : undefined,
+    };
   };
 
-  // ===== AUTO-DETECT CATEGORY FROM DESCRIPTION =====
+  // ===== AUTO-DETECT CATEGORY & TRIAGE FROM DESCRIPTION =====
   useEffect(() => {
     if (formData.description) {
-      const detectedCategory = triageByKeywords(formData.description);
-      if (detectedCategory) {
-        setFormData(prev => ({ ...prev, category: detectedCategory }));
-        setAiAnalysis(`✨ Auto-detected: ${detectedCategory}`);
+      const triage = triageByKeywords(formData.description);
+      setWomenSafetyFlag(triage.isAfterDark);
+      if (triage.category) {
+        setFormData(prev => ({
+          ...prev,
+          category: triage.category!,
+          criticalScore: triage.suggestedScore && prev.criticalScore === 5 ? triage.suggestedScore : prev.criticalScore,
+        }));
+        setAiAnalysis(
+          `✨ AI Keyword Triage: ${triage.category}${triage.isAfterDark ? ' · 🌙 Flagged for Women Safety Mode' : ''}`
+        );
+      } else if (triage.isAfterDark) {
+        setAiAnalysis('🌙 After-dark safety keywords detected — prioritized for Women Safety Mode');
       }
+    } else {
+      setWomenSafetyFlag(false);
     }
   }, [formData.description]);
+
+  // ===== CLIENT-SIDE PHOTO LIGHTING / HAZARD TRIAGE =====
+  const analyzePhotoLighting = (dataUrl: string, filename: string): Promise<{ isLowLight: boolean; avgBrightness: number }> => {
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const canvas = document.createElement('canvas');
+          canvas.width = 48;
+          canvas.height = 48;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return resolve({ isLowLight: false, avgBrightness: 128 });
+          ctx.drawImage(img, 0, 0, 48, 48);
+          const pixels = ctx.getImageData(0, 0, 48, 48).data;
+          let sum = 0;
+          for (let i = 0; i < pixels.length; i += 4) {
+            sum += 0.299 * pixels[i] + 0.587 * pixels[i + 1] + 0.114 * pixels[i + 2];
+          }
+          const avg = Math.round(sum / (48 * 48));
+          resolve({ isLowLight: avg < 80, avgBrightness: avg });
+        } catch {
+          resolve({ isLowLight: /night|dark|light/i.test(filename), avgBrightness: 128 });
+        }
+      };
+      img.onerror = () => resolve({ isLowLight: false, avgBrightness: 128 });
+      img.src = dataUrl;
+    });
+  };
 
   // ===== EXIF EXTRACTION FUNCTION =====
   const extractGPSFromPhoto = async (file: File) => {
@@ -132,18 +225,29 @@ const EnhancedReportForm: React.FC<EnhancedReportFormProps> = ({
     if (file) {
       setPhoto(file);
       const reader = new FileReader();
-      reader.onloadend = () => {
-        setPhotoPreview(reader.result as string);
+      reader.onloadend = async () => {
+        const preview = reader.result as string;
+        setPhotoPreview(preview);
+        const lightInfo = await analyzePhotoLighting(preview, file.name);
+        const hasGPS = await extractGPSFromPhoto(file);
+        if (lightInfo.isLowLight) {
+          setWomenSafetyFlag(true);
+          setFormData(prev => ({
+            ...prev,
+            category: prev.category === 'Pothole' && !prev.description ? 'Streetlight' : prev.category,
+          }));
+        }
+        if (hasGPS && lightInfo.isLowLight) {
+          setAiAnalysis(`📍 GPS extracted + 🌙 Low-light photo triage (brightness ${lightInfo.avgBrightness}/255)`);
+        } else if (hasGPS) {
+          setAiAnalysis('📍 GPS coordinates extracted from photo EXIF!');
+        } else if (lightInfo.isLowLight) {
+          setAiAnalysis(`🌙 Low-light hazard detected in photo (brightness ${lightInfo.avgBrightness}/255) — flagged for Women Safety Mode.`);
+        } else {
+          setAiAnalysis('📷 Photo attached (no EXIF GPS found — use current location or map coordinates).');
+        }
       };
       reader.readAsDataURL(file);
-      
-      // Extract GPS data from EXIF
-      const hasGPS = await extractGPSFromPhoto(file);
-      if (hasGPS) {
-        setAiAnalysis('📍 GPS coordinates extracted from photo!');
-      } else {
-        setAiAnalysis('⚠️ No GPS data found in photo. Use current location or enter coordinates manually.');
-      }
     }
   };
 
@@ -183,6 +287,36 @@ const EnhancedReportForm: React.FC<EnhancedReportFormProps> = ({
         throw new Error('You must be logged in to submit a report. Please login first.');
       }
 
+      // Offline Queue Fallback if disconnected
+      const saveOffline = async () => {
+        const photoDataUrl = photo ? await fileToCompressedDataUrl(photo) : undefined;
+        enqueueOfflineReport({
+          category: formData.category,
+          severity: formData.criticalScore,
+          description: formData.description,
+          userExperience: formData.userExperience,
+          latitude: formData.latitude,
+          longitude: formData.longitude,
+          gpsExtracted,
+          photoDataUrl,
+          photoName: photo?.name,
+        });
+        setQueuedCount(getOfflineReports().length);
+        alert(
+          '📶 Offline Mode: Report Saved Locally!\n\n' +
+          `Category: ${formData.category}\n` +
+          `Location: ${formData.latitude.toFixed(4)}, ${formData.longitude.toFixed(4)}\n\n` +
+          '🔄 It is queued in offline storage and will automatically sync to WinGuard & the Official Dashboard when internet connectivity returns.'
+        );
+        onSuccess();
+        onClose();
+      };
+
+      if (!navigator.onLine) {
+        await saveOffline();
+        return;
+      }
+
       // Create FormData for multipart upload
       const submitData = new FormData();
       submitData.append('category', formData.category);
@@ -200,23 +334,20 @@ const EnhancedReportForm: React.FC<EnhancedReportFormProps> = ({
         submitData.append('photo', photo);
       }
 
-      console.log('Submitting report with data:', {
-        category: formData.category,
-        severity: formData.criticalScore,
-        latitude: formData.latitude,
-        longitude: formData.longitude,
-        hasPhoto: !!photo,
-        gpsExtracted
-      });
-
       // Submit to backend (use relative URL to leverage proxy)
-      const response = await fetch('/api/reports', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${token}`
-        },
-        body: submitData
-      });
+      let response: Response;
+      try {
+        response = await fetch('/api/reports', {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${token}`
+          },
+          body: submitData
+        });
+      } catch {
+        await saveOffline();
+        return;
+      }
 
       const responseData = await response.json();
       console.log('Server response:', responseData);
@@ -228,14 +359,14 @@ const EnhancedReportForm: React.FC<EnhancedReportFormProps> = ({
       // Show success message with integrated features
       alert('✅ Report submitted successfully!\n\n' +
             `Category: ${formData.category}\n` +
-            `GPS: ${gpsExtracted ? '📍 Extracted from photo EXIF' : '📌 Manual entry'}\n` +
+            `GPS: ${gpsExtracted ? '📍 Extracted from photo EXIF' : '📌 Coordinates set'}\n` +
             `Location: ${formData.latitude.toFixed(4)}, ${formData.longitude.toFixed(4)}\n` +
             `Critical Score: ${formData.criticalScore}/10\n\n` +
-            '✨ Your report will appear on the dashboard map shortly!\n' +
-            '✓ EXIF GPS Extraction\n' +
+            '✨ Your report is now live on the Official Dashboard & Citizen Map!\n' +
+            '✓ EXIF GPS & Photo Triage\n' +
             '✓ Keyword Triage Auto-detection\n' +
-            '✓ Database Integration\n' +
-            '✓ Live Map Sync');
+            '✓ PostgreSQL + PostGIS Sync\n' +
+            '✓ Real-Time Socket.IO Broadcast');
       
       onSuccess();
       onClose();
@@ -256,8 +387,18 @@ const EnhancedReportForm: React.FC<EnhancedReportFormProps> = ({
         <div className="p-6 bg-gradient-to-r from-red-500 to-red-600 text-white rounded-t-3xl sticky top-0 z-10">
           <div className="flex items-center justify-between">
             <div>
-              <h2 className="text-2xl font-bold">Report an Issue</h2>
-              <p className="text-sm opacity-90 mt-1">Help make Bengaluru safer with photo evidence</p>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-2xl font-bold">Report an Issue</h2>
+                <span className={`px-2.5 py-0.5 rounded-full text-xs font-bold ${isOnline ? 'bg-green-400/30 text-white' : 'bg-amber-400 text-gray-900'}`}>
+                  {isOnline ? '● Online' : '📶 Offline Queue Ready'}
+                </span>
+                {queuedCount > 0 && (
+                  <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-white/20 text-white">
+                    {queuedCount} queued
+                  </span>
+                )}
+              </div>
+              <p className="text-sm opacity-90 mt-1">Help make cities safer with photo evidence & AI keyword triage</p>
             </div>
             <button
               onClick={onClose}
@@ -292,11 +433,11 @@ const EnhancedReportForm: React.FC<EnhancedReportFormProps> = ({
 
           {/* AI Analysis / GPS Status */}
           {aiAnalysis && (
-            <div className="p-4 bg-blue-50 border border-blue-200 rounded-xl flex items-center gap-3 animate-fade-in">
-              <span className="material-symbols-outlined text-blue-600">
+            <div className={`p-4 rounded-xl flex items-center gap-3 animate-fade-in border ${womenSafetyFlag ? 'bg-purple-50 border-purple-300' : 'bg-blue-50 border-blue-200'}`}>
+              <span className={`material-symbols-outlined ${womenSafetyFlag ? 'text-purple-600' : 'text-blue-600'}`}>
                 {gpsExtracted ? 'location_on' : 'auto_awesome'}
               </span>
-              <p className="text-sm text-blue-800 font-medium">{aiAnalysis}</p>
+              <p className={`text-sm font-medium ${womenSafetyFlag ? 'text-purple-900' : 'text-blue-800'}`}>{aiAnalysis}</p>
             </div>
           )}
 

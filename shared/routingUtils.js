@@ -81,10 +81,10 @@ function calculateLightingScore(hazards) {
  * Calculate police presence score
  */
 function calculatePolicePresence(safeHavens) {
-  const policeBooths = safeHavens.filter(s => s.type === 'police_booth').length;
+  const policeOrMetro = safeHavens.filter(s => s.type === 'police_booth' || s.type === 'metro' || s.type === 'hospital').length;
   
-  // More police booths = higher score
-  return Math.min(100, policeBooths * 30);
+  // More police booths / metro safe zones = higher score
+  return Math.min(100, policeOrMetro * 30);
 }
 
 /**

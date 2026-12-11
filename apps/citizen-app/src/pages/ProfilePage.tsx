@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
+import io from 'socket.io-client';
 import { useAuth } from '../contexts/AuthContext';
 
 interface Report {
@@ -16,7 +17,7 @@ interface Report {
 
 const ProfilePage: React.FC = () => {
   const navigate = useNavigate();
-  const { user, logout } = useAuth();
+  const { user, token, logout } = useAuth();
   
   const [isEditing, setIsEditing] = useState(false);
   const [reports, setReports] = useState<Report[]>([]);
@@ -28,18 +29,30 @@ const ProfilePage: React.FC = () => {
     location: 'Bengaluru, Karnataka'
   });
 
-  // Fetch user's reports
+  // Fetch user's reports and subscribe to live status updates
   useEffect(() => {
-    fetchUserReports();
-  }, []);
+    if (token) {
+      fetchUserReports();
+    }
+    const socket = io('http://localhost:3000');
+    socket.on('report-status-changed', () => {
+      if (token) fetchUserReports();
+    });
+    socket.on('report-resolved', () => {
+      if (token) fetchUserReports();
+    });
+    return () => {
+      socket.disconnect();
+    };
+  }, [token]);
 
   const fetchUserReports = async () => {
     try {
       setLoadingReports(true);
-      const token = localStorage.getItem('token');
-      const response = await fetch('http://localhost:3000/api/reports', {
+      const authToken = token || localStorage.getItem('winguard_token');
+      const response = await fetch('/api/reports', {
         headers: {
-          'Authorization': `Bearer ${token}`
+          'Authorization': `Bearer ${authToken}`
         }
       });
       const data = await response.json();

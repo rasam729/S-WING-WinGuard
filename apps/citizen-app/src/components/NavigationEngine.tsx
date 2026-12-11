@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { mockIssues } from '../store/issuesStore';
+import { ALL_METRO_STATIONS } from '@shared/bengaluruMetro';
 import {
   calculateGuardianPathWithRoads,
   calculateRouteStats,
@@ -186,9 +187,22 @@ const NavigationEngine: React.FC<NavigationEngineProps> = ({
     setIsCalculating(true);
 
     try {
-      // Prepare hazards and safe havens
+      // Prepare hazards and safe havens (Police Booths + Hospitals + Namma Metro Safe Zones)
       const hazards = mockIssues.filter(i => i.status !== 'resolved');
-      const safeHavens = mockIssues.filter(i => i.type === 'police_booth' || i.type === 'hospital');
+      const metroSafeHavens = ALL_METRO_STATIONS.map((s, idx) => ({
+        id: 9000 + idx,
+        type: 'metro',
+        latitude: s.lat,
+        longitude: s.lng,
+        status: 'resolved',
+        description: `${s.name} Metro Safe Zone`,
+        reportedAt: 'Permanent',
+        severity: 0,
+      }));
+      const safeHavens = [
+        ...mockIssues.filter(i => i.type === 'police_booth' || i.type === 'hospital'),
+        ...metroSafeHavens,
+      ];
 
       // Calculate Guardian Path (Safe Route) with road following
       const guardianResult = await calculateGuardianPathWithRoads(

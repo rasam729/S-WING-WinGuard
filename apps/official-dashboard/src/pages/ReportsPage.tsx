@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
+import io from 'socket.io-client';
 import { useAuthStore } from '../store/authStore';
 
 interface Report {
@@ -31,9 +32,42 @@ export default function ReportsPage() {
   const [allReports, setAllReports] = useState<Report[]>([]);
   const [filter, setFilter] = useState<'all' | 'pending' | 'in_progress' | 'resolved'>('all');
   const [loading, setLoading] = useState(true);
+  const [updatingId, setUpdatingId] = useState<number | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
 
-  useEffect(() => { fetchReports(); }, []);
+  useEffect(() => {
+    fetchReports();
+    const socket = io('http://localhost:3000');
+    socket.on('new-report', () => fetchReports());
+    socket.on('report-status-changed', () => fetchReports());
+    socket.on('report-resolved', () => fetchReports());
+    return () => { socket.disconnect(); };
+  }, []);
+
+  const handleStatusChange = async (reportId: number, status: 'In Progress' | 'Resolved') => {
+    setUpdatingId(reportId);
+    try {
+      const token = useAuthStore.getState().token;
+      const endpoint = status === 'Resolved' && token
+        ? `/api/reports/${reportId}/resolve`
+        : `/api/reports/${reportId}/status`;
+      const res = await fetch(endpoint, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: status === 'Resolved' && token ? undefined : JSON.stringify({ status }),
+      });
+      if (res.ok) {
+        await fetchReports();
+      }
+    } catch (err) {
+      console.error('Error updating report status:', err);
+    } finally {
+      setUpdatingId(null);
+    }
+  };
 
   const fetchReports = async () => {
     setLoading(true);
@@ -286,7 +320,25 @@ export default function ReportsPage() {
                         )}
 
                         {/* Actions */}
-                        <div className="flex items-center gap-2 mt-4">
+                        <div className="flex flex-wrap items-center gap-2 mt-4">
+                          {normaliseStatus(report.status) === 'pending' && (
+                            <button
+                              onClick={() => handleStatusChange(report.report_id, 'In Progress')}
+                              disabled={updatingId === report.report_id}
+                              className="px-4 py-1.5 bg-blue-600 text-white rounded-lg text-sm font-bold hover:bg-blue-700 transition-colors disabled:opacity-50"
+                            >
+                              {updatingId === report.report_id ? 'Updating...' : '⚙️ Start Fixing'}
+                            </button>
+                          )}
+                          {normaliseStatus(report.status) !== 'resolved' && (
+                            <button
+                              onClick={() => handleStatusChange(report.report_id, 'Resolved')}
+                              disabled={updatingId === report.report_id}
+                              className="px-4 py-1.5 bg-green-600 text-white rounded-lg text-sm font-bold hover:bg-green-700 transition-colors disabled:opacity-50"
+                            >
+                              {updatingId === report.report_id ? 'Updating...' : '✅ Mark Resolved'}
+                            </button>
+                          )}
                           <button
                             onClick={() => navigate('/issues')}
                             className="px-4 py-1.5 bg-teal-600 text-white rounded-lg text-sm font-bold hover:bg-teal-700 transition-colors"

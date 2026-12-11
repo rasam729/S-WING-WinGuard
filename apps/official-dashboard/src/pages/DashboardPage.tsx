@@ -9,6 +9,8 @@ import { useAuthStore } from '../store/authStore';
 import { useIssuesStore, Issue } from '../store/issuesStore';
 import 'leaflet/dist/leaflet.css';
 import io from 'socket.io-client';
+import BengaluruMetroLayer from '../components/BengaluruMetroLayer';
+import { MAP_CITY_PRESETS, MapCityPreset } from '@shared/bengaluruMetro';
 
 // Custom marker icons with glowing effect
 const createGlowingIcon = (icon: string, status: 'critical' | 'in_progress' | 'resolved') => {
@@ -74,7 +76,7 @@ interface CitizenReport {
 export default function DashboardPage() {
   const navigate = useNavigate();
   const { logout } = useAuthStore();
-  const { issues, updateIssueStatus, addIssue, getStats } = useIssuesStore();
+  const { issues, updateIssueStatus, addIssue, upsertIssues, getStats } = useIssuesStore();
   const stats = getStats();
   
   const [selectedIssue, setSelectedIssue] = useState<Issue | null>(null);
@@ -82,6 +84,10 @@ export default function DashboardPage() {
   const [installType, setInstallType] = useState<'streetlight' | 'police_booth' | 'hospital' | null>(null);
   const [clickedLocation, setClickedLocation] = useState<[number, number] | null>(null);
   const [citizenReports, setCitizenReports] = useState<CitizenReport[]>([]);
+  const [infrastructure, setInfrastructure] = useState<any[]>([]);
+  const [showMetroLayer, setShowMetroLayer] = useState(true);
+  const [showInfraLayer, setShowInfraLayer] = useState(true);
+  const [activePresetId, setActivePresetId] = useState<string>('global');
   const [loadingReports, setLoadingReports] = useState(true);
   void selectedIssue; void setSelectedIssue; void citizenReports; void loadingReports;
   
@@ -172,10 +178,30 @@ export default function DashboardPage() {
     }
   };
 
+  const fetchInfrastructure = async () => {
+    try {
+      const response = await fetch('/api/infrastructure');
+      const data = await response.json();
+      if (data.success && Array.isArray(data.data)) {
+        setInfrastructure(data.data);
+      }
+    } catch (error) {
+      console.error('Error fetching infrastructure:', error);
+    }
+  };
+
+  const applyCityPreset = (preset: MapCityPreset) => {
+    setActivePresetId(preset.id);
+    if (mapRef.current) {
+      mapRef.current.flyTo(preset.center, preset.zoom, { duration: 1.5 });
+    }
+  };
+
   // Fetch citizen reports from API and convert to issues
   useEffect(() => {
     fetchCitizenReports();
     fetchNotifications();
+    fetchInfrastructure();
     
     // Connect to socket for live updates
     const socket = io('http://localhost:3000');
@@ -250,10 +276,25 @@ export default function DashboardPage() {
       fetchNotifications();
     });
 
+    socket.on('report-status-changed', () => {
+      fetchCitizenReports();
+      fetchNotifications();
+    });
+
+    socket.on('report-resolved', () => {
+      fetchCitizenReports();
+      fetchNotifications();
+    });
+
+    socket.on('infrastructure-added', () => {
+      fetchInfrastructure();
+    });
+
     // Refresh every 30 seconds as fallback
     const interval = setInterval(() => {
       fetchCitizenReports();
       fetchNotifications();
+      fetchInfrastructure();
     }, 30000);
 
     return () => {
@@ -269,31 +310,25 @@ export default function DashboardPage() {
       if (data.success && data.data && data.data.reports) {
         const reports = data.data.reports;
         setCitizenReports(reports);
-        
-        // Convert citizen reports to issues and add to store
-        reports.forEach((report: CitizenReport) => {
-          // Check if this report is already in issues (by checking if report_id exists)
+
+        const mappedIssues: Issue[] = reports.map((report: any) => {
           const issueId = report.report_id + 10000;
-          const existingIssue = issues.find(issue => issue.id === issueId);
-          
-          // Map category to issue type
           let issueType: 'pothole' | 'streetlight' | 'police_booth' | 'hospital' = 'pothole';
-          const category = report.category.toLowerCase();
-          
-          if (category.includes('pothole') || category.includes('road crack')) {
+          const category = (report.category || '').toLowerCase();
+
+          if (category.includes('pothole') || category.includes('road crack') || category.includes('road damage')) {
             issueType = 'pothole';
-          } else if (category.includes('streetlight') || category.includes('light')) {
+          } else if (category.includes('streetlight') || category.includes('light') || category.includes('dark')) {
             issueType = 'streetlight';
           } else if (category.includes('police')) {
             issueType = 'police_booth';
           } else if (category.includes('hospital')) {
             issueType = 'hospital';
           }
-          
-          // Map status to issue status
+
           let issueStatus: 'critical' | 'in_progress' | 'resolved' = 'critical';
-          const status = report.status.toLowerCase();
-          
+          const status = (report.status || '').toLowerCase();
+
           if (status.includes('resolved') || status === 'resolved') {
             issueStatus = 'resolved';
           } else if (status.includes('progress') || status === 'in progress') {
@@ -301,45 +336,39 @@ export default function DashboardPage() {
           } else {
             issueStatus = 'critical';
           }
-          
-          // Calculate time ago
+
           const reportDate = new Date(report.created_at);
-          const now = new Date();
-          const diffMs = now.getTime() - reportDate.getTime();
-          const diffMins = Math.floor(diffMs / 60000);
+          const diffMs = Date.now() - reportDate.getTime();
+          const diffMins = Math.max(0, Math.floor(diffMs / 60000));
           const diffHours = Math.floor(diffMs / 3600000);
           const diffDays = Math.floor(diffMs / 86400000);
-          
+
           let timeAgo = 'Just now';
-          if (diffMins < 60) {
+          if (diffMins < 1) {
+            timeAgo = 'Just now';
+          } else if (diffMins < 60) {
             timeAgo = `${diffMins} minute${diffMins !== 1 ? 's' : ''} ago`;
           } else if (diffHours < 24) {
             timeAgo = `${diffHours} hour${diffHours !== 1 ? 's' : ''} ago`;
           } else {
             timeAgo = `${diffDays} day${diffDays !== 1 ? 's' : ''} ago`;
           }
-          
-          if (!existingIssue) {
-            // Create new issue from citizen report
-            const newIssue: Issue = {
-              id: issueId,
-              type: issueType,
-              latitude: report.latitude,
-              longitude: report.longitude,
-              status: issueStatus,
-              description: `${report.category}: ${report.description}`,
-              reportedAt: timeAgo,
-              severity: report.severity
-            };
-            
-            addIssue(newIssue);
-          } else {
-            // Update existing issue if status changed
-            if (existingIssue.status !== issueStatus) {
-              updateIssueStatus(issueId, issueStatus);
-            }
-          }
+
+          return {
+            id: issueId,
+            type: issueType,
+            latitude: Number(report.latitude),
+            longitude: Number(report.longitude),
+            status: issueStatus,
+            description: `${report.category}: ${report.description}`,
+            reportedAt: timeAgo,
+            severity: report.severity,
+            roadType: report.road_type || 'MDR',
+            contractorName: report.contractor_name || undefined,
+          };
         });
+
+        upsertIssues(mappedIssues);
       }
     } catch (error) {
       console.error('Error fetching citizen reports:', error);
@@ -1104,6 +1133,48 @@ export default function DashboardPage() {
                   </div>
                 )}
               </div>
+
+              {/* Map Presets & Bengaluru Namma Metro Overlay Controls */}
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-gray-100">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-bold text-gray-500 uppercase tracking-wider mr-1">Region:</span>
+                  {MAP_CITY_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      onClick={() => applyCityPreset(preset)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all border ${
+                        activePresetId === preset.id
+                          ? 'bg-teal-600 text-white border-teal-600 shadow-sm'
+                          : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-teal-50 hover:border-teal-300'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    onClick={() => setShowMetroLayer((prev) => !prev)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-all flex items-center gap-1.5 ${
+                      showMetroLayer
+                        ? 'bg-purple-600 text-white border-purple-600 shadow-sm'
+                          : 'bg-white text-gray-700 border-gray-300 hover:border-purple-400'
+                    }`}
+                  >
+                    🚇 Namma Metro {showMetroLayer ? 'ON' : 'OFF'}
+                  </button>
+                  <button
+                    onClick={() => setShowInfraLayer((prev) => !prev)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-all flex items-center gap-1.5 ${
+                      showInfraLayer
+                        ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
+                        : 'bg-white text-gray-700 border-gray-300 hover:border-blue-400'
+                    }`}
+                  >
+                    👮🏥 Safe Infrastructure {showInfraLayer ? 'ON' : 'OFF'}
+                  </button>
+                </div>
+              </div>
             </div>
             
             {/* Coordinate Picker Instructions */}
@@ -1185,6 +1256,40 @@ export default function DashboardPage() {
                 
                 <MapRefSetter />
                 <MapClickHandler />
+
+                {/* Bengaluru Namma Metro Lines & Safe-Zone Stations */}
+                <BengaluruMetroLayer visible={showMetroLayer} highlightSafeZones={true} />
+
+                {/* Police Booths, Hospitals & Streetlights from Infrastructure DB */}
+                {showInfraLayer && infrastructure.map((infra) => (
+                  <Marker
+                    key={`infra-${infra.infra_id}`}
+                    position={[Number(infra.latitude), Number(infra.longitude)]}
+                    icon={L.divIcon({
+                      className: 'custom-marker',
+                      html: `<div style="background: ${
+                        infra.type === 'police_booth' ? '#2563eb' :
+                        infra.type === 'hospital' ? '#db2777' :
+                        infra.status === 'broken' ? '#dc2626' : '#eab308'
+                      }; width: 28px; height: 28px; border-radius: 50%; border: 2px solid white; box-shadow: 0 2px 8px rgba(0,0,0,0.35); display: flex; align-items: center; justify-content: center; font-size: 14px;">${
+                        infra.type === 'police_booth' ? '👮' :
+                        infra.type === 'hospital' ? '🏥' : '💡'
+                      }</div>`,
+                      iconSize: [28, 28],
+                      iconAnchor: [14, 14],
+                    })}
+                  >
+                    <Popup>
+                      <div className="text-xs min-w-[180px]">
+                        <p className="font-bold text-gray-900 capitalize">{infra.type.replace('_', ' ')}</p>
+                        <p className="mt-1">
+                          Status: <span className={`font-bold ${infra.status === 'broken' ? 'text-red-600' : 'text-green-600'}`}>{infra.status}</span>
+                        </p>
+                        {infra.notes && <p className="text-gray-600 mt-1">{infra.notes}</p>}
+                      </div>
+                    </Popup>
+                  </Marker>
+                ))}
                 
                 {/* Render all issues with glowing markers */}
                 {issues.map((issue) => {
@@ -1442,6 +1547,22 @@ export default function DashboardPage() {
                     <div className="w-3 h-3 rounded-full bg-green-600 shadow-lg"></div>
                     <span className="text-xs font-medium text-gray-700">Resolved</span>
                   </div>
+                  {showMetroLayer && (
+                    <div className="pt-2 mt-2 border-t border-gray-200 space-y-1.5">
+                      <div className="flex items-center gap-2">
+                        <span className="w-3 h-1.5 rounded bg-[#8b5cf6] inline-block"></span>
+                        <span className="text-[11px] font-medium text-gray-700">Purple Line</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="w-3 h-1.5 rounded bg-[#16a34a] inline-block"></span>
+                        <span className="text-[11px] font-medium text-gray-700">Green Line</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="w-3 h-1.5 rounded bg-[#eab308] inline-block"></span>
+                        <span className="text-[11px] font-medium text-gray-700">Yellow Line</span>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
               

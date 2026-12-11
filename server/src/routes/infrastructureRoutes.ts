@@ -30,7 +30,7 @@ router.get(
     try {
       const { type } = req.query;
 
-      let query = 'SELECT infra_id, type, status, ST_Y(location::geometry) as latitude, ST_X(location::geometry) as longitude, installed_date, last_maintenance, notes, created_at FROM infrastructure WHERE 1=1';
+      let query = 'SELECT infrastructure_id as infra_id, type, status, ST_Y(location::geometry) as latitude, ST_X(location::geometry) as longitude, installed_date, last_maintenance, notes, created_at FROM infrastructure WHERE 1=1';
       const params: any[] = [];
       
       if (type) {
@@ -76,7 +76,7 @@ router.post(
       const query = `
         INSERT INTO infrastructure (type, status, location, notes, installed_date)
         VALUES ($1, $2, ST_GeogFromText($3), $4, CURRENT_TIMESTAMP)
-        RETURNING infra_id, type, status, ST_Y(location::geometry) as latitude, ST_X(location::geometry) as longitude, installed_date, notes
+        RETURNING infrastructure_id as infra_id, type, status, ST_Y(location::geometry) as latitude, ST_X(location::geometry) as longitude, installed_date, notes
       `;
 
       const locationWKT = `POINT(${longitude} ${latitude})`;
@@ -115,7 +115,7 @@ router.delete(
       const { id } = req.params;
 
       const result = await pool.query(
-        'DELETE FROM infrastructure WHERE infra_id = $1 RETURNING *',
+        'DELETE FROM infrastructure WHERE infrastructure_id = $1 RETURNING *',
         [id]
       );
 

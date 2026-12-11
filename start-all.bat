@@ -31,13 +31,13 @@ echo    All Services Started!
 echo ========================================
 echo.
 echo Backend API:        http://localhost:3000
-echo Official Dashboard: http://localhost:5173
-echo Citizen App:        http://localhost:5174
+echo Citizen App:        http://localhost:5173
+echo Official Dashboard: http://localhost:5174
 echo.
 echo Press any key to open the dashboard in your browser...
 pause >nul
 
-start http://localhost:5173
+start http://localhost:5174
 
 echo.
 echo Services are running in separate windows.

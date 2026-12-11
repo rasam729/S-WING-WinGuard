@@ -171,7 +171,7 @@ INSERT INTO reports (
 -- ============================================
 ('Pothole', 7, 'Road damage from construction',
  ST_SetSRID(ST_MakePoint(116.4074, 39.9042), 4326)::geography, 'In Progress',
- 'NH', 'Chang\'an Avenue', '2021-09-25', 'Wei Infrastructure',
+ 'NH', 'Chang''an Avenue', '2021-09-25', 'Wei Infrastructure',
  'Chaoyang', 'Beijing', 'China', 15000, 10000, 15000, NOW() - INTERVAL '19 days'),
 
 ('Pothole', 8, 'Multiple potholes on ring road',

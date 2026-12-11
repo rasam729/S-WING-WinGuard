@@ -26,6 +26,7 @@ router.get('/notifications', async (req: Request, res: Response) => {
     let query = `
       SELECT 
         n.notification_id,
+        n.user_id,
         n.report_id,
         n.message,
         n.type,

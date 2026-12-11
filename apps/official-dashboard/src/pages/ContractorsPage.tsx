@@ -281,7 +281,7 @@ export default function ContractorsPage() {
                 <div className="mb-4">
                   <p className="text-gray-400 text-xs mb-2">Specializations:</p>
                   <div className="flex flex-wrap gap-2">
-                    {contractor.specialization.slice(0, 3).map((spec, idx) => (
+                    {contractor.specialization.slice(0, 3).map((spec: string, idx: number) => (
                       <span key={idx} className="px-2 py-1 bg-blue-500/20 text-blue-400 rounded text-xs">
                         {spec}
                       </span>

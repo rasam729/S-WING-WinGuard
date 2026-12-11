@@ -13,6 +13,7 @@ export interface Issue {
   city?: string;
   country?: string;
   roadType?: string;
+  contractorName?: string;
   estimatedCost?: number;
   currency?: string;
 }
@@ -20,6 +21,7 @@ export interface Issue {
 interface IssuesStore {
   issues: Issue[];
   addIssue: (issue: Issue) => void;
+  upsertIssues: (incoming: Issue[]) => void;
   updateIssueStatus: (id: string | number, status: 'critical' | 'in_progress' | 'resolved') => void;
   getStats: () => {
     total: number;
@@ -46,6 +48,7 @@ const initialIssues: Issue[] = GLOBAL_ISSUES.slice(0, 14).map(g => ({
   city: g.city,
   country: g.country,
   roadType: g.roadType,
+  contractorName: g.contractorName,
   estimatedCost: g.estimatedCost,
   currency: g.currency
 }));
@@ -53,13 +56,30 @@ const initialIssues: Issue[] = GLOBAL_ISSUES.slice(0, 14).map(g => ({
 export const useIssuesStore = create<IssuesStore>((set, get) => ({
   issues: initialIssues,
 
-  addIssue: (issue) => set((state) => ({
-    issues: [...state.issues, issue]
-  })),
+  addIssue: (issue) => set((state) => {
+    const exists = state.issues.some(i => String(i.id) === String(issue.id));
+    if (exists) {
+      return {
+        issues: state.issues.map(i => (String(i.id) === String(issue.id) ? { ...i, ...issue } : i))
+      };
+    }
+    return { issues: [issue, ...state.issues] };
+  }),
+
+  upsertIssues: (incoming) => set((state) => {
+    const byId = new Map<string, Issue>();
+    state.issues.forEach(i => byId.set(String(i.id), i));
+    incoming.forEach(item => {
+      const key = String(item.id);
+      const prev = byId.get(key);
+      byId.set(key, prev ? { ...prev, ...item } : item);
+    });
+    return { issues: Array.from(byId.values()) };
+  }),
 
   updateIssueStatus: (id, status) => set((state) => ({
     issues: state.issues.map(issue =>
-      issue.id === id ? { ...issue, status } : issue
+      String(issue.id) === String(id) ? { ...issue, status } : issue
     )
   })),
 

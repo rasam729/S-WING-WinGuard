@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
+import io from 'socket.io-client';
 import { useAuthStore } from '../store/authStore';
 import { useIssuesStore } from '../store/issuesStore';
 import { convertCurrency } from '../data/globalData';
@@ -32,9 +33,14 @@ export default function IssuesPage() {
   const [assignModalOpen, setAssignModalOpen] = useState(false);
   const [assigningIssue, setAssigningIssue] = useState<string | number | null>(null);
 
-  // Fetch citizen reports from API
+  // Fetch citizen reports from API & sync in real time via Socket.IO
   useEffect(() => {
     fetchCitizenReports();
+    const socket = io('http://localhost:3000');
+    socket.on('new-report', () => fetchCitizenReports());
+    socket.on('report-status-changed', () => fetchCitizenReports());
+    socket.on('report-resolved', () => fetchCitizenReports());
+    return () => { socket.disconnect(); };
   }, []);
 
   const fetchCitizenReports = async () => {
@@ -103,15 +109,25 @@ export default function IssuesPage() {
 
       // If this allocation was triggered as part of a resolve flow, then resolve via backend
       if (pendingResolve.action === 'resolve') {
-        const response = await fetch(`http://localhost:3000/api/reports/${pendingResolve.issueId}/resolve`, { method: 'PATCH', headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) } });
+        const reportId = typeof pendingResolve.issueId === 'number' && pendingResolve.issueId > 10000
+          ? pendingResolve.issueId - 10000
+          : pendingResolve.issueId;
+        const response = await fetch(`/api/reports/${reportId}/resolve`, {
+          method: 'PATCH',
+          headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) }
+        });
         if (response.ok) {
-          const data = await response.json();
           updateIssueStatus(pendingResolve.issueId, 'resolved');
+          await fetchCitizenReports();
           alert('✅ Report marked as resolved!\nCitizen notified.');
-          const socketWindow = window as any;
-      if (socketWindow.socket) socketWindow.socket.emit('report-resolved', { reportId: pendingResolve.issueId, category: data.data?.category || 'Report', userId: data.data?.user_id });
         } else {
-          throw new Error('Failed to resolve report');
+          // Seeded global issues (string IDs like CN-001) live only in frontend store
+          if (typeof pendingResolve.issueId === 'string' && isNaN(Number(pendingResolve.issueId))) {
+            updateIssueStatus(pendingResolve.issueId, 'resolved');
+            alert('✅ Global issue marked as resolved!');
+          } else {
+            throw new Error('Failed to resolve report');
+          }
         }
       }
     } catch (e) {
@@ -128,19 +144,33 @@ export default function IssuesPage() {
     setUpdatingId(issueId);
     try {
       updateIssueStatus(issueId, newStatus);
-
-      // Send notification
-      const issue = issues.find(i => i.id === issueId);
-      if (issue) {
-        await fetch('/api/notifications', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            user_id: 1,
-            message: `Your report about ${issue.type} status updated to: ${newStatus}`,
-            type: 'info'
-          })
+      const token = useAuthStore.getState().token;
+      const numericId = Number(issueId);
+      if (!isNaN(numericId)) {
+        const reportId = numericId > 10000 ? numericId - 10000 : numericId;
+        const statusText = newStatus === 'resolved' ? 'Resolved' : newStatus === 'in_progress' ? 'In Progress' : 'Report Received';
+        await fetch(`/api/reports/${reportId}/status`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {})
+          },
+          body: JSON.stringify({ status: statusText })
         });
+        await fetchCitizenReports();
+      } else {
+        const issue = issues.find(i => i.id === issueId);
+        if (issue) {
+          await fetch('/api/notifications', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              user_id: 1,
+              message: `Your report about ${issue.type} status updated to: ${newStatus}`,
+              type: 'info'
+            })
+          });
+        }
       }
     } catch (error) {
       console.error('Error updating status:', error);
@@ -400,22 +430,6 @@ export default function IssuesPage() {
                           Assign Contractor
                         </button>
                         
-                        {/* Allocate Budget for Citizen Report */}
-                        <button
-                          onClick={() => {
-                            const defaultAmt = Math.max(500, issue.severity * 200);
-                            const simulatedUSD = Math.round(convertCurrency(defaultAmt, 'USD', 'USD'));
-                            setAllocDefaults({ amount: simulatedUSD, currency: 'USD', title: issue.description, timeline: '' });
-                            setPendingResolve({ issueId: issue.id, action: 'allocate' });
-                            setAllocModalOpen(true);
-                          }}
-                          className="px-6 py-3 bg-yellow-500 text-white rounded-xl text-sm font-bold hover:bg-yellow-600 transition-all shadow-md flex items-center gap-2"
-                        >
-                          <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 24 24">
-                            <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-2h2v2zm0-4h-2V7h2v6z"/>
-                          </svg>
-                          Allocate Budget
-                        </button>
                         {/* Allocate Budget Button */}
                         <button
                           onClick={() => {
@@ -545,13 +559,41 @@ export default function IssuesPage() {
 
                       {/* Action Buttons */}
                       <div className="flex flex-wrap items-center gap-3">
+                        {report.status !== 'Resolved' && report.status !== 'In Progress' && (
+                          <button
+                            onClick={async () => {
+                              setUpdatingId(report.report_id);
+                              try {
+                                const token = useAuthStore.getState().token;
+                                const response = await fetch(`/api/reports/${report.report_id}/status`, {
+                                  method: 'PATCH',
+                                  headers: {
+                                    'Content-Type': 'application/json',
+                                    ...(token ? { Authorization: `Bearer ${token}` } : {})
+                                  },
+                                  body: JSON.stringify({ status: 'In Progress' })
+                                });
+                                if (response.ok) {
+                                  updateIssueStatus(report.report_id + 10000, 'in_progress');
+                                  fetchCitizenReports();
+                                }
+                              } finally {
+                                setUpdatingId(null);
+                              }
+                            }}
+                            disabled={updatingId === report.report_id}
+                            className="px-4 py-3 bg-blue-600 text-white rounded-xl font-bold text-sm hover:bg-blue-700 shadow-md transition-all disabled:opacity-50"
+                          >
+                            ⚙️ Start Fixing
+                          </button>
+                        )}
                         {/* Resolve Button for Citizen Reports */}
                         <button
                           onClick={async () => {
                             setUpdatingId(report.report_id);
                             try {
                               const token = useAuthStore.getState().token;
-                              const response = await fetch(`http://localhost:3000/api/reports/${report.report_id}/resolve`, {
+                              const response = await fetch(`/api/reports/${report.report_id}/resolve`, {
                                 method: 'PATCH',
                                 headers: {
                                   'Authorization': `Bearer ${token}`
@@ -559,6 +601,7 @@ export default function IssuesPage() {
                               });
                               
                               if (response.ok) {
+                                updateIssueStatus(report.report_id + 10000, 'resolved');
                                 alert('✅ Report marked as resolved!\n\n' +
                                       '📢 Citizen has been notified via:\n' +
                                       '• Browser notification\n' +

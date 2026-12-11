@@ -7,7 +7,11 @@ import io from 'socket.io-client';
 import { useAuth } from '../contexts/AuthContext';
 import ViosaChatbot from '../components/ViosaChatbot';
 import NavigationEngine from '../components/NavigationEngine';
+import BengaluruMetroLayer from '../components/BengaluruMetroLayer';
+import EmergencySOSModal from '../components/EmergencySOSModal';
 import { calculateDistance } from '../store/issuesStore';
+import { MAP_CITY_PRESETS, MapCityPreset, findNearestMetroStations } from '@shared/bengaluruMetro';
+import { getOfflineReports, syncOfflineReports } from '../utils/offlineQueue';
 
 // Fix Leaflet default marker icons
 delete (L.Icon.Default.prototype as any)._getIconUrl;
@@ -55,13 +59,19 @@ interface Notification {
 
 const MapPage: React.FC = () => {
   const navigate = useNavigate();
-  const { logout, user } = useAuth();
+  const { logout, user, token } = useAuth();
   const [reports, setReports] = useState<Report[]>([]);
   const [infrastructure, setInfrastructure] = useState<any[]>([]);
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [showNotifications, setShowNotifications] = useState(false);
   const [showNavigationEngine, setShowNavigationEngine] = useState(false);
   const [showChatbot, setShowChatbot] = useState(false);
+  const [showSOSModal, setShowSOSModal] = useState(false);
+  const [showMetroLayer, setShowMetroLayer] = useState(true);
+  const [womenSafetyMode, setWomenSafetyMode] = useState(false);
+  const [activePresetId, setActivePresetId] = useState<string>('india');
+  const [isOnline, setIsOnline] = useState<boolean>(typeof navigator !== 'undefined' ? navigator.onLine : true);
+  const [offlineQueueCount, setOfflineQueueCount] = useState<number>(() => getOfflineReports().length);
   const [showCoordinatePicker, setShowCoordinatePicker] = useState(false);
   const [pickedCoordinates, setPickedCoordinates] = useState<[number, number] | null>(null);
   const [pickedPlaceName, setPickedPlaceName] = useState<string>('');
@@ -186,11 +196,32 @@ const MapPage: React.FC = () => {
     return null;
   };
 
+  const handleSyncOfflineQueue = async () => {
+    const authToken = token || localStorage.getItem('winguard_token');
+    const result = await syncOfflineReports(authToken);
+    setOfflineQueueCount(getOfflineReports().length);
+    if (result.syncedCount > 0) {
+      fetchReports();
+      alert(`🔄 Synced ${result.syncedCount} offline report(s) to WinGuard!`);
+    }
+  };
+
   useEffect(() => {
     fetchReports();
     fetchNotifications();
     fetchInfrastructure();
-    
+    if (navigator.onLine && getOfflineReports().length > 0) {
+      handleSyncOfflineQueue();
+    }
+
+    const onOnline = () => {
+      setIsOnline(true);
+      handleSyncOfflineQueue();
+    };
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+
     // Request notification permission
     if ('Notification' in window && Notification.permission === 'default') {
       Notification.requestPermission();
@@ -274,12 +305,14 @@ const MapPage: React.FC = () => {
     
     return () => {
       socket.disconnect();
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
     };
   }, []);
 
   const fetchReports = async () => {
     try {
-      const response = await fetch('http://localhost:3000/api/map/map-data');
+      const response = await fetch('/api/map/map-data');
       const data = await response.json();
       if (data.success) {
         // Filter out resolved issues - only show active issues
@@ -295,7 +328,7 @@ const MapPage: React.FC = () => {
 
   const fetchInfrastructure = async () => {
     try {
-      const response = await fetch('http://localhost:3000/api/infrastructure');
+      const response = await fetch('/api/infrastructure');
       const data = await response.json();
       if (data.success) {
         setInfrastructure(data.data);
@@ -307,7 +340,7 @@ const MapPage: React.FC = () => {
 
   const fetchNotifications = async () => {
     try {
-      const response = await fetch('http://localhost:3000/api/notifications?unread_only=true');
+      const response = await fetch('/api/notifications?unread_only=true');
       const data = await response.json();
       if (data.success) {
         setNotifications(data.data);
@@ -316,6 +349,51 @@ const MapPage: React.FC = () => {
       console.error('Error fetching notifications:', error);
     }
   };
+
+  const applyCityPreset = (preset: MapCityPreset) => {
+    setActivePresetId(preset.id);
+    if (mapRef.current) {
+      mapRef.current.flyTo(preset.center, preset.zoom, { duration: 1.5 });
+    }
+  };
+
+  const flyToLocation = (lat: number, lng: number, zoom = 15) => {
+    if (mapRef.current) {
+      mapRef.current.flyTo([lat, lng], zoom, { duration: 1.5 });
+    }
+  };
+
+  // Compute Women Safety Mode after-dark insights near user or Bengaluru center
+  const safetyRefPoint = userLocation || BENGALURU_CENTER;
+  const darkHazardReports = reports.filter((r) => {
+    const cat = (r.category || '').toLowerCase();
+    const desc = (r.description || '').toLowerCase();
+    return (
+      cat.includes('streetlight') ||
+      cat.includes('dark') ||
+      cat.includes('crime') ||
+      /dark|light|isolated|unsafe|harass/.test(desc)
+    );
+  });
+  const brokenStreetlights = infrastructure.filter(
+    (i) => i.type === 'streetlight' && i.status === 'broken'
+  );
+  const nearbyDarkZonesCount =
+    darkHazardReports.filter(
+      (r) =>
+        calculateDistance(
+          { lat: safetyRefPoint[0], lng: safetyRefPoint[1] },
+          { lat: r.latitude, lng: r.longitude }
+        ) <= 3
+    ).length +
+    brokenStreetlights.filter(
+      (s) =>
+        calculateDistance(
+          { lat: safetyRefPoint[0], lng: safetyRefPoint[1] },
+          { lat: Number(s.latitude), lng: Number(s.longitude) }
+        ) <= 3
+    ).length;
+  const nearestMetroForBanner = findNearestMetroStations(safetyRefPoint[0], safetyRefPoint[1], 1)[0];
 
   const getMarkerColor = (status: string, severity: number, type: string) => {
     // Hospitals are always pink
@@ -668,6 +746,64 @@ const MapPage: React.FC = () => {
         <MapRefSetter />
         {/* Map click handler for coordinate picking */}
         <MapClickHandler />
+
+        {/* Bengaluru Namma Metro Lines & Safe-Zone Stations */}
+        <BengaluruMetroLayer
+          visible={showMetroLayer}
+          highlightSafeZones={womenSafetyMode}
+          onSelectStation={(st) => {
+            flyToLocation(st.lat, st.lng, 16);
+          }}
+        />
+
+        {/* Women Safety Mode: Highlight Dark Zones, Broken Streetlights & Safe Havens */}
+        {womenSafetyMode && (
+          <>
+            {darkHazardReports.map((r) => (
+              <Circle
+                key={`ws-rep-${r.report_id}`}
+                center={[r.latitude, r.longitude]}
+                radius={280}
+                pathOptions={{
+                  color: '#dc2626',
+                  fillColor: '#ef4444',
+                  fillOpacity: 0.18,
+                  weight: 2,
+                  dashArray: '6 4',
+                }}
+              />
+            ))}
+            {brokenStreetlights.map((s) => (
+              <Circle
+                key={`ws-light-${s.infra_id}`}
+                center={[Number(s.latitude), Number(s.longitude)]}
+                radius={220}
+                pathOptions={{
+                  color: '#f59e0b',
+                  fillColor: '#fbbf24',
+                  fillOpacity: 0.2,
+                  weight: 2,
+                  dashArray: '4 4',
+                }}
+              />
+            ))}
+            {infrastructure
+              .filter((i) => i.type === 'police_booth' || i.type === 'hospital')
+              .map((safe) => (
+                <Circle
+                  key={`ws-safe-${safe.infra_id}`}
+                  center={[Number(safe.latitude), Number(safe.longitude)]}
+                  radius={300}
+                  pathOptions={{
+                    color: safe.type === 'police_booth' ? '#2563eb' : '#db2777',
+                    fillColor: safe.type === 'police_booth' ? '#3b82f6' : '#ec4899',
+                    fillOpacity: 0.12,
+                    weight: 1.5,
+                  }}
+                />
+              ))}
+          </>
+        )}
         
         {/* Picked coordinate marker */}
         {pickedCoordinates && (
@@ -934,6 +1070,90 @@ const MapPage: React.FC = () => {
               </div>
             )}
           </div>
+
+          {/* Quick Controls: Focus Bengaluru, Metro Layer, Women Safety Mode, Offline Sync */}
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {MAP_CITY_PRESETS.slice(0, 3).map((preset) => (
+              <button
+                key={preset.id}
+                onClick={() => applyCityPreset(preset)}
+                className={`px-3 py-1.5 rounded-full text-xs font-bold shadow-md transition-all border ${
+                  activePresetId === preset.id
+                    ? 'bg-teal-600 text-white border-teal-700'
+                    : 'bg-white/95 text-gray-700 border-gray-200 hover:bg-teal-50'
+                }`}
+              >
+                {preset.label}
+              </button>
+            ))}
+
+            <button
+              onClick={() => setShowMetroLayer((prev) => !prev)}
+              className={`px-3 py-1.5 rounded-full text-xs font-bold shadow-md transition-all border ${
+                showMetroLayer
+                  ? 'bg-purple-600 text-white border-purple-700'
+                  : 'bg-white/95 text-gray-700 border-gray-200 hover:bg-purple-50'
+              }`}
+            >
+              🚇 Metro {showMetroLayer ? 'ON' : 'OFF'}
+            </button>
+
+            <button
+              onClick={() => {
+                const next = !womenSafetyMode;
+                setWomenSafetyMode(next);
+                if (next && activePresetId !== 'bengaluru') {
+                  const blr = MAP_CITY_PRESETS.find((p) => p.id === 'bengaluru');
+                  if (blr) applyCityPreset(blr);
+                }
+              }}
+              className={`px-3 py-1.5 rounded-full text-xs font-bold shadow-md transition-all border ${
+                womenSafetyMode
+                  ? 'bg-gradient-to-r from-fuchsia-600 to-purple-700 text-white border-fuchsia-500 ring-2 ring-fuchsia-300'
+                  : 'bg-white/95 text-fuchsia-700 border-fuchsia-200 hover:bg-fuchsia-50'
+              }`}
+            >
+              🌙 Women Safety {womenSafetyMode ? 'ON' : 'OFF'}
+            </button>
+
+            {(!isOnline || offlineQueueCount > 0) && (
+              <button
+                onClick={handleSyncOfflineQueue}
+                className="px-3 py-1.5 rounded-full text-xs font-bold shadow-md bg-amber-500 text-white border border-amber-600 hover:bg-amber-600"
+              >
+                {isOnline ? `🔄 Sync ${offlineQueueCount} Offline` : `📶 Offline (${offlineQueueCount} queued)`}
+              </button>
+            )}
+          </div>
+
+          {/* After-Dark Women Safety Alert Strip */}
+          {womenSafetyMode && (
+            <div className="bg-gradient-to-r from-slate-900 via-purple-950 to-fuchsia-950 text-white rounded-2xl p-3.5 shadow-xl border border-fuchsia-500/40 flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs space-y-0.5">
+                <p className="font-extrabold text-fuchsia-300 flex items-center gap-1.5">
+                  🌙 Woman Commuting After Dark — Active Protection
+                </p>
+                <p className="text-gray-200">
+                  ⚠️ <strong>{nearbyDarkZonesCount}</strong> dark/broken-light zones nearby · Nearest Metro Safe Zone:{' '}
+                  <strong>{nearestMetroForBanner?.name}</strong> ({nearestMetroForBanner?.distanceKm.toFixed(1)} km)
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => navigate('/safe-route?womenSafety=1')}
+                  className="px-3 py-1.5 bg-emerald-500 hover:bg-emerald-600 text-white rounded-xl text-xs font-bold shadow transition"
+                >
+                  🛡️ Guardian Path
+                </button>
+                <button
+                  onClick={() => setShowSOSModal(true)}
+                  className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-bold shadow transition"
+                >
+                  🚨 SOS Help
+                </button>
+              </div>
+            </div>
+          )}
           
           {/* Coordinate Picker Info */}
           {showCoordinatePicker && pickedCoordinates && (
@@ -958,7 +1178,7 @@ const MapPage: React.FC = () => {
       </div>
 
       {/* Modern Floating Action Buttons */}
-      <div className="floating-action-buttons absolute bottom-28 right-6 flex flex-col gap-3 z-[999]">
+      <div className="floating-action-buttons absolute bottom-60 right-4 flex flex-col gap-2.5 z-[999]">
         {isTrackingLocation ? (
           <button
             onClick={stopLocationTracking}
@@ -1039,7 +1259,22 @@ const MapPage: React.FC = () => {
               <div className="w-4 h-4 rounded-full bg-blue-500 shadow-sm flex-shrink-0"></div>
               <span className="text-sm text-gray-700 font-medium mobile-text-xs">👮 Police Booth</span>
             </div>
-            
+            <div className="flex items-center gap-3 mobile-gap-2">
+              <div className="w-4 h-4 rounded-full bg-pink-500 shadow-sm flex-shrink-0"></div>
+              <span className="text-sm text-gray-700 font-medium mobile-text-xs">🏥 Hospital</span>
+            </div>
+            {showMetroLayer && (
+              <div className="flex items-center gap-3 mobile-gap-2 pt-1 border-t border-gray-100">
+                <div className="w-4 h-1.5 rounded bg-purple-600 shadow-sm flex-shrink-0"></div>
+                <span className="text-xs text-gray-700 font-semibold">🚇 Namma Metro</span>
+              </div>
+            )}
+            {womenSafetyMode && (
+              <div className="flex items-center gap-3 mobile-gap-2">
+                <div className="w-4 h-4 rounded-full border-2 border-dashed border-red-600 bg-red-200 flex-shrink-0"></div>
+                <span className="text-xs text-fuchsia-800 font-semibold">🌙 Dark / Unlit Zone</span>
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -1198,10 +1433,18 @@ const MapPage: React.FC = () => {
         </div>
       )}
 
-      {/* Safe Route floating button */}
-      <div className="absolute bottom-24 right-4 z-[998] pointer-events-auto">
+      {/* Safe Route & SOS floating buttons */}
+      <div className="absolute bottom-24 right-4 z-[998] pointer-events-auto flex flex-col gap-2.5 items-end">
         <button
-          onClick={() => navigate('/safe-route')}
+          onClick={() => setShowSOSModal(true)}
+          className="flex items-center gap-1.5 bg-gradient-to-br from-red-600 to-rose-700 text-white px-4 py-2.5 rounded-2xl shadow-2xl hover:scale-105 transition-transform border-2 border-white font-black text-xs animate-pulse"
+          title="Emergency SOS & Live GPS Share"
+        >
+          <span className="text-base">🚨</span>
+          <span>SOS / Help</span>
+        </button>
+        <button
+          onClick={() => navigate(womenSafetyMode ? '/safe-route?womenSafety=1' : '/safe-route')}
           className="flex flex-col items-center gap-1 bg-gradient-to-br from-green-500 to-teal-600 text-white px-4 py-3 rounded-2xl shadow-2xl hover:scale-105 transition-transform border border-green-400"
           title="Safe Route Planner"
         >
@@ -1209,6 +1452,16 @@ const MapPage: React.FC = () => {
           <span className="text-xs font-bold">Safe Route</span>
         </button>
       </div>
+
+      {/* Emergency SOS & Quick Help Modal */}
+      <EmergencySOSModal
+        isOpen={showSOSModal}
+        onClose={() => setShowSOSModal(false)}
+        userLocation={userLocation}
+        infrastructure={infrastructure}
+        onFlyToLocation={(lat, lng) => flyToLocation(lat, lng, 16)}
+        onOpenSafeRoute={() => navigate('/safe-route?womenSafety=1')}
+      />
 
       {/* Modern Route Info Panel - Shows active route details */}
       {activeRoute && routeStats && (

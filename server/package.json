@@ -16,7 +16,8 @@
     "create-users": "ts-node -r tsconfig-paths/register src/scripts/createTestUsers.ts",
     "create-official": "ts-node -r tsconfig-paths/register src/scripts/createOfficialUser.ts",
     "schema-update": "ts-node -r tsconfig-paths/register src/scripts/runSchemaUpdates.ts",
-    "check-tables": "ts-node -r tsconfig-paths/register src/scripts/checkTables.ts"
+    "check-tables": "ts-node -r tsconfig-paths/register src/scripts/checkTables.ts",
+    "setup:all": "ts-node -r tsconfig-paths/register src/scripts/setupAll.ts"
   },
   "dependencies": {
     "@winguard/shared": "*",
